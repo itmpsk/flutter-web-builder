@@ -14,13 +14,16 @@ ENV FLUTTER_ROOT=/opt/flutter \
 ARG FLUTTER_VERSION=3.50.4
 ARG FLUTTER_REVISION
 # Flutter uses the Git checkout to identify the SDK and its engine revision.
+# Normalize archive owners before this layer is saved. Rootless builders must
+# be able to unpack every layer, including the Gradle wrapper in the web cache.
 RUN git clone --depth 1 --branch "${FLUTTER_VERSION}" --single-branch \
         https://github.com/flutter/flutter.git "$FLUTTER_ROOT" \
     && cd "$FLUTTER_ROOT" \
     && test "$(git rev-parse HEAD)" = "${FLUTTER_REVISION:-$(git rev-parse HEAD)}" \
     && git switch -c stable \
     && flutter precache --web \
-    && flutter --version --machine | grep -F "\"frameworkVersion\": \"${FLUTTER_VERSION}\""
+    && flutter --version --machine | grep -F "\"frameworkVersion\": \"${FLUTTER_VERSION}\"" \
+    && chown -hR 0:0 "$FLUTTER_ROOT" /root/.pub-cache
 
 LABEL org.opencontainers.image.title="Flutter Web Builder" \
       org.opencontainers.image.description="Flutter SDK with web artifacts for Linux AMD64 and ARM64" \
