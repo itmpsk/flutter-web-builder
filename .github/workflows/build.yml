@@ -1,0 +1,152 @@
+name: Flutter Web Builder
+
+on:
+  push:
+    branches: [main]
+    paths: [Dockerfile, .dockerignore, 'ci/**', '.github/workflows/build.yml']
+  pull_request:
+    paths: [Dockerfile, .dockerignore, 'ci/**', '.github/workflows/build.yml']
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flutter-builder-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/itmpsk/flutter-web-builder
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      version: ${{ steps.sdk.outputs.version }}
+      minor: ${{ steps.sdk.outputs.minor }}
+      revision: ${{ steps.sdk.outputs.revision }}
+      build: ${{ steps.sdk.outputs.build }}
+    steps:
+      - name: Sign in for the scheduled release check
+        if: github.event_name == 'schedule'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve the current stable SDK
+        id: sdk
+        shell: bash
+        run: |
+          release=$(curl -fsSL --retry 3 --max-time 60 \
+            https://storage.googleapis.com/flutter_infra_release/releases/releases_linux.json |
+            jq -er '.current_release.stable as $hash |
+              first(.releases[] | select(.channel == "stable" and .hash == $hash)) |
+              [.version, .hash] | @tsv')
+          read -r version revision <<< "$release"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$revision" =~ ^[a-f0-9]{40}$ ]]
+          echo "Flutter $version at $revision"
+          {
+            echo "version=$version"
+            echo "minor=${version%.*}"
+            echo "revision=$revision"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]]; then
+            if docker buildx imagetools inspect "$IMAGE:$version" --raw > manifest.json; then
+              if jq -e '[.manifests[].platform | select(.os=="linux") | .architecture]
+                  | contains(["amd64","arm64"])' manifest.json > /dev/null; then
+                echo "Both architectures are published. Skipping build."
+                echo "build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: release
+    if: needs.release.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build native Linux image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            FLUTTER_VERSION=${{ env.VERSION }}
+            FLUTTER_REVISION=${{ needs.release.outputs.revision }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          tags: ${{ env.IMAGE }}:${{ env.VERSION }}-${{ matrix.arch }}
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=flutter-web-${{ matrix.arch }}
+          cache-to: type=gha,scope=flutter-web-${{ matrix.arch }},mode=max
+
+      - name: Compile a sample Flutter web application
+        run: docker run --rm -i "$IMAGE:$VERSION-$ARCH" sh -s -- "$VERSION" < ci/smoke-test.sh
+
+      - name: Sign in to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push tested architecture
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: docker push "$IMAGE:$VERSION-$ARCH"
+
+  publish:
+    needs: [release, build]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      packages: write
+    env:
+      VERSION: ${{ needs.release.outputs.version }}
+      MINOR: ${{ needs.release.outputs.minor }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish and verify the multi-platform manifest
+        shell: bash
+        run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:$MINOR" -t "$IMAGE:stable" -t "$IMAGE:latest" -t "$IMAGE:$VERSION" \
+            "$IMAGE:$VERSION-amd64" "$IMAGE:$VERSION-arm64"
+          docker buildx imagetools inspect "$IMAGE:$VERSION" --raw |
+            jq -e '[.manifests[].platform | select(.os=="linux") | .architecture]
+              | contains(["amd64","arm64"])'
